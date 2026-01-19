@@ -32,17 +32,34 @@ class GuideCreatorFlow(Flow[GuideCreatorState]):
     def get_user_input(self):
         """Get input from the user about the guide topic and audience"""
         print("\n=== Create Your Comprehensive Guide ===\n")
+        import os
 
-        # Get user input
-        self.state.topic = input("What topic would you like to create a guide for? ")
+        # Priority 1: Check if already set in state (passed via kickoff)
+        # Priority 2: Check Environment Variables
+        # Priority 3: Try interactive input
+        # Priority 4: Fallback to defaults
 
-        # Get audience level with validation
-        while True:
-            audience = input("Who is your target audience? (beginner/intermediate/advanced) ").lower()
-            if audience in ["beginner", "intermediate", "advanced"]:
-                self.state.audience_level = audience
-                break
-            print("Please enter 'beginner', 'intermediate', or 'advanced'")
+        if not self.state.topic:
+            self.state.topic = os.getenv("FLOW_TOPIC")
+            if not self.state.topic:
+                try:
+                    self.state.topic = input("What topic would you like to create a guide for? ").strip()
+                except (EOFError, Exception):
+                    self.state.topic = "Artificial Intelligence" # EDIT THIS DEFAULT TOPIC
+                    print(f"Using default topic: {self.state.topic}")
+
+        if not self.state.audience_level:
+            self.state.audience_level = os.getenv("FLOW_AUDIENCE")
+            if not self.state.audience_level:
+                try:
+                    audience = input("Who is your target audience? (beginner/intermediate/advanced) ").lower().strip()
+                    if audience in ["beginner", "intermediate", "advanced"]:
+                        self.state.audience_level = audience
+                    else:
+                        self.state.audience_level = "beginner"
+                except (EOFError, Exception):
+                    self.state.audience_level = "beginner" # EDIT THIS DEFAULT AUDIENCE
+                    print(f"Using default audience: {self.state.audience_level}")
 
         print(f"\nCreating a guide on {self.state.topic} for {self.state.audience_level} audience...\n")
         return self.state
@@ -52,33 +69,72 @@ class GuideCreatorFlow(Flow[GuideCreatorState]):
         """Create a structured outline for the guide using a direct LLM call"""
         print("Creating guide outline...")
 
-        # Initialize the LLM
-        llm = LLM(model="openai/gpt-4o-mini", response_format=GuideOutline)
+        # Initialize the LLM - Use gemini/ prefix for LiteLLM/CrewAI to recognize the provider correctly
+        llm = LLM(model="ollama/qwen2.5:1.5b")
 
         # Create the messages for the outline
         messages = [
-            {"role": "system", "content": "You are a helpful assistant designed to output JSON."},
+            {"role": "system", "content": "You are a helpful assistant designed to output complex JSON objects. Return ONLY valid JSON."},
             {"role": "user", "content": f"""
             Create a detailed outline for a comprehensive guide on "{state.topic}" for {state.audience_level} level learners.
 
-            The outline should include:
-            1. A compelling title for the guide
-            2. An introduction to the topic
-            3. 4-6 main sections that cover the most important aspects of the topic
-            4. A conclusion or summary
+            The outline MUST be a JSON object with the following structure:
+            {{
+                "title": "Compelling Title",
+                "introduction": "Brief introduction text",
+                "target_audience": "Description of learners",
+                "sections": [
+                    {{
+                        "title": "Section Title",
+                        "description": "What this section covers"
+                    }}
+                ],
+                "conclusion": "Summary text"
+            }}
 
-            For each section, provide a clear title and a brief description of what it should cover.
+            Provide 4-6 main sections. Return ONLY the JSON.
             """}
         ]
 
-        # Make the LLM call with JSON response format
-        response = llm.call(messages=messages)
+        # Make the LLM call
+        try:
+            print(f"Calling LLM for topic: {state.topic}")
+            response = llm.call(messages=messages)
+            print("LLM call successful")
+        except Exception as e:
+            print(f"Error calling LLM: {str(e)}")
+            raise e
+
+        # Clean the response - extract JSON content using regex
+        import re
+        raw_response = response.strip()
+        print(f"Raw response length: {len(raw_response)}")
+        
+        # Try to find JSON content between { and }
+        json_match = re.search(r'(\{.*\})', raw_response, re.DOTALL)
+        if json_match:
+            raw_response = json_match.group(1)
+        else:
+            # Fallback to cleaning markdown blocks
+            if raw_response.startswith("```json"):
+                raw_response = raw_response[7:-3].strip()
+            elif raw_response.startswith("```"):
+                raw_response = raw_response[3:-3].strip()
 
         # Parse the JSON response
-        outline_dict = json.loads(response)
-        self.state.guide_outline = GuideOutline(**outline_dict)
+        try:
+            outline_dict = json.loads(raw_response)
+            self.state.guide_outline = GuideOutline(**outline_dict)
+        except Exception as e:
+            print(f"Error parsing JSON: {str(e)}")
+            print(f"Raw response was: {raw_response}")
+            raise e
 
         # Save the outline to a file
+        import os
+        if not os.path.exists("output"):
+            os.makedirs("output")
+            
         with open("output/guide_outline.json", "w") as f:
             json.dump(outline_dict, f, indent=2)
 
